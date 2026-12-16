@@ -3,15 +3,13 @@ import requests
 import pandas as pd
 import numpy as np
 import time
-import io
-import urllib.parse
 import urllib3
 import os
 import re
 import sqlite3
 import uuid
 import threading
-from datetime import datetime, date
+from datetime import date
 
 # Bosch 사내망 환경 경고 차단
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -235,30 +233,14 @@ def get_price_data(code, max_pages=10, page_size=60):
         if col in full_df.columns:
             full_df[col] = pd.to_numeric(full_df[col].astype(str).str.replace(',', ''), errors='coerce')
 
-    return full_df.dropna(subset=['날짜', '종가']).sort_values('날짜').reset_index(drop=True)
+    full_df = full_df.dropna(subset=['날짜', '종가'])
+    # 페이지가 겹쳐 같은 날짜가 중복으로 올 수 있어 날짜 기준으로 제거한다.
+    full_df = full_df.drop_duplicates(subset=['날짜'], keep='last')
+    return full_df.sort_values('날짜').reset_index(drop=True)
 
 # ─────────────────────────────────────────────
 # 2. 보존된 보조 지표 연산 및 점수 산정 엔진
 # ─────────────────────────────────────────────
-def get_ma5_slope(price_series):
-    try:
-        ma5 = price_series.rolling(5).mean()
-        if len(ma5) < 4:
-            return 0
-        slope = ma5.iloc[-1] - ma5.iloc[-3]
-        pct = slope / ma5.iloc[-3] * 100 if ma5.iloc[-3] != 0 else 0
-        return pct
-    except Exception:
-        return 0
-
-def calc_bollinger(series, period=20, std_mult=2):
-    ma = series.rolling(period).mean()
-    std = series.rolling(period).std()
-    upper = ma + std_mult * std
-    lower = ma - std_mult * std
-    bandwidth = (upper - lower) / ma * 100
-    return upper, lower, bandwidth
-
 def calc_cci(df, period=20):
     tp = (df['고가'] + df['저가'] + df['종가']) / 3
     ma = tp.rolling(period).mean()
@@ -422,8 +404,8 @@ def calc_signal_score(last, prev, ichimoku_status, w_ichimoku_status,
     elif (accum_level == 2 and not is_high_disp and score >= 1): signal = "🧺 매집진행"
     elif (score >= 1 and disparity <= 6 and has_turn and not is_falling_entry): signal = "🌱 진입준비"
     elif (is_below_cloud and momentum_up and score >= 0): signal = "🔄 바닥탐색"
-    elif (is_below_cloud and momentum_down): signal = "🔻 하락가속"
     elif (score <= -5 and cloud_breakdown and momentum_down): signal = "🧊 적극매도"
+    elif (is_below_cloud and momentum_down): signal = "🔻 하락가속"
     elif score <= -3: signal = "📉 매도관심"
     elif is_below_cloud and is_low_disp: signal = "🔽 추세하락"
     elif is_above_cloud and is_high_disp: signal = "🔼 추세상승"
@@ -533,6 +515,11 @@ def analyze_stock(code, name, current_change):
             '거래량': 'sum'
         }).dropna()
 
+        # 아직 끝나지 않은 이번 주는 주봉 신호에서 제외한다.
+        # (resample('W')의 마지막 행은 이번 주 일요일 날짜로 표시된다)
+        if len(df_w) and date.today() <= df_w.index[-1].date():
+            df_w = df_w.iloc[:-1]
+
         if len(df_w) >= 53:
             w_high_9 = df_w['고가'].rolling(9).max()
             w_low_9 = df_w['저가'].rolling(9).min()
@@ -560,9 +547,10 @@ def analyze_stock(code, name, current_change):
                 w_prev2 = df_w_final.iloc[-3]
                 w_prev3 = df_w_final.iloc[-4]
                 w_prev4 = df_w_final.iloc[-5]
+                # 미완성 주를 제외했으므로 최근 완료된 두 주를 본다.
                 weekly_two_bullish = (
-                    w_prev['종가'] > w_prev['시가']
-                    and w_prev2['종가'] > w_prev2['시가']
+                    w_last['종가'] > w_last['시가']
+                    and w_prev['종가'] > w_prev['시가']
                 )
 
                 w_price_now = w_last['종가']
@@ -577,10 +565,10 @@ def analyze_stock(code, name, current_change):
                 w_breakdown_weeks = find_recent_cloud_cross(df_w_final, "down")
 
                 if w_above_now:
-                    breakout_age = "이번주" if w_breakout_weeks == 0 else f"{w_breakout_weeks}주전"
+                    breakout_age = "지난주" if w_breakout_weeks == 0 else f"{w_breakout_weeks}주전"
                     w_ichimoku_status = f"🔥 상향돌파({breakout_age})" if w_breakout_weeks is not None else "📈 구름대 위"
                 elif w_below_now:
-                    breakdown_age = "이번주" if w_breakdown_weeks == 0 else f"{w_breakdown_weeks}주전"
+                    breakdown_age = "지난주" if w_breakdown_weeks == 0 else f"{w_breakdown_weeks}주전"
                     w_ichimoku_status = f"🧊 하향이탈({breakdown_age})" if w_breakdown_weeks is not None else "📉 구름대 아래"
                 else:
                     w_prior_rows = [w_prev, w_prev2, w_prev3, w_prev4]
@@ -727,13 +715,25 @@ def style_pct(val):
 
 def compress_display(df: pd.DataFrame) -> pd.DataFrame:
     d = df.copy()
-    ichi_map = {
-        "🔥 최근 상향돌파": "🔥상향돌파", "🧊 최근 하향이탈": "🧊하향이탈",
-        "📈 구름대 위": "📈위", "📉 구름대 아래": "📉아래", "🌫️ 구름대 진입": "🌫️진입",
-        "🌫️ 구름대 내부": "🌫️내부"
-    }
-    d['일목(일봉)'] = d['일목(일봉)'].replace(ichi_map)
-    d['일목(주봉)'] = d['일목(주봉)'].replace(ichi_map)
+    def compress_ichimoku(v):
+        # 실제 상태 문자열 예: "🔥 상향돌파(당일)", "🧊 하향이탈(3일전)",
+        # "📈 구름대 위", "⚠️ 구름대하락진입", "🌫️ 구름대 내부"
+        text = str(v)
+        for prefix, short in [
+            ("🔥 상향돌파", "🔥상향돌파"),
+            ("🧊 하향이탈", "🧊하향이탈"),
+            ("⚠️ 구름대하락진입", "⚠️하락진입"),
+            ("🌱 구름대상승진입", "🌱상승진입"),
+            ("📈 구름대 위", "📈위"),
+            ("📉 구름대 아래", "📉아래"),
+            ("🌫️ 구름대 내부", "🌫️내부"),
+        ]:
+            if text.startswith(prefix):
+                return short + text[len(prefix):]
+        return text
+
+    d['일목(일봉)'] = d['일목(일봉)'].apply(compress_ichimoku)
+    d['일목(주봉)'] = d['일목(주봉)'].apply(compress_ichimoku)
 
     def compress_ma(v):
         parts = str(v).split(' ')
@@ -1206,25 +1206,7 @@ active_job_id = st.session_state.get("analysis_job_id")
 if active_job_id:
     render_analysis_progress(active_job_id, st.session_state.get("analysis_market", market))
 
-if not start_btn and 'df_all' in st.session_state:
-    df = st.session_state['df_all']
-    display_df = apply_filter(df, st.session_state.filter)
-    if not active_job_id:
-        update_metrics(df)
-        result_title.subheader(f"🔍 결과 리스트 ({st.session_state.filter} / {len(display_df)}개)")
-        show_styled_dataframe(display_df, selectable=True)
-
-    if not active_job_id and not display_df.empty:
-        email_summary = display_df[['종목명', '현재가', '총점', '신호', '매집(20일)', '일목(일봉)', '일목(주봉)']].to_string(index=False)
-        encoded_body = urllib.parse.quote(f"주식 분석 리포트\n\n{email_summary}")
-        mailto_url = f"mailto:?subject=주식리포트&body={encoded_body}"
-        st.markdown(
-            f'<a href="{mailto_url}" target="_self" style="text-decoration:none;">'
-            f'<div style="background-color:#0078d4;color:white;padding:15px;border-radius:8px;'
-            f'text-align:center;font-weight:bold;">📧 현재 리스트 Outlook 전송</div></a>',
-            unsafe_allow_html=True
-        )
-elif not active_job_id and 'df_all' not in st.session_state:
+if not active_job_id:
     with main_result_area.container():
         st.info("왼쪽 사이드바에서 '분석 시작' 버튼을 눌러주세요.")
 
