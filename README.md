@@ -12,21 +12,55 @@ pip install -r requirements.txt
 streamlit run stockfind.py
 ```
 
-## 설정 (선택)
+## Supabase 설정 (관찰 목록 영구 저장)
 
-관찰 목록을 Supabase에 저장하려면 아래 값 중 하나를 설정하세요.
-설정하지 않으면 로컬 SQLite DB 파일에 저장됩니다.
+설정하지 않으면 관찰 목록은 임시 SQLite에 저장되며,
+Streamlit Cloud 재시작 후 사라집니다. 영구 저장하려면 아래 두 단계가 모두 필요합니다.
 
-- 환경변수: `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`
-- 또는 `.streamlit/secrets.toml`:
+### 1) watchlist 테이블 만들기
+
+Supabase 프로젝트의 **SQL Editor**에서 실행하세요.
+
+```sql
+create table if not exists public.watchlist (
+    code text primary key,
+    name text not null,
+    market text not null,
+    added_at text not null,
+    baseline_date text not null,
+    baseline_price double precision not null
+);
+```
+
+### 2) Streamlit secrets 넣기
+
+Streamlit Cloud 앱의 **Settings → Secrets**에 아래 둘 중 한 형식으로 넣으세요.
+값은 Supabase 프로젝트의 **Settings → API**에서 확인할 수 있습니다
+(URL은 Project URL, 키는 `service_role` 키).
+
+평평한 형식:
+
+```toml
+SUPABASE_URL = "https://프로젝트ID.supabase.co"
+SUPABASE_SERVICE_ROLE_KEY = "service_role 키"
+```
+
+섹션 형식:
 
 ```toml
 [supabase]
-url = "..."
-service_role_key = "..."
+url = "https://프로젝트ID.supabase.co"
+service_role_key = "service_role 키"
 ```
 
-`secrets.toml`과 DB 파일은 `.gitignore`에 포함되어 있으니 커밋하지 마세요.
+넣은 뒤 앱을 재시작(Reboot)하면 관찰 목록 화면에
+"저장소: Supabase 영구 DB (연결됨)"이 표시됩니다.
+로컬 실행 시에는 환경변수 `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`나
+`.streamlit/secrets.toml`을 써도 됩니다.
+
+> ⚠️ `service_role` 키는 DB 보안 규칙(RLS)을 우회하는 관리자 키입니다.
+> 코드나 저장소에 커밋하지 말고 Streamlit secrets에만 넣으세요.
+> 앱 주소만 알면 누구나 관찰 목록을 바꿀 수 있으니, 앱 공유 범위를 확인하세요.
 
 ## 면책
 

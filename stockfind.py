@@ -11,21 +11,30 @@ import uuid
 import threading
 from datetime import date
 
+from supabase_config import (
+    describe_supabase_error,
+    missing_supabase_settings,
+    parse_supabase_config,
+)
+
 # Bosch 사내망 환경 경고 차단
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 WATCHLIST_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stock_watchlist.db")
 
-def get_supabase_config():
+
+def _streamlit_secrets():
     try:
-        config = st.secrets.get("supabase", {})
+        return st.secrets
     except Exception:
-        config = {}
-    url = config.get("url") or os.getenv("SUPABASE_URL")
-    key = config.get("service_role_key") or os.getenv("SUPABASE_SERVICE_ROLE_KEY")
-    if not url or not key:
         return None
-    return url.rstrip("/"), key
+
+def get_supabase_config():
+    # [supabase] 섹션 형식과 SUPABASE_URL = "..." 평평한 형식 모두 인식
+    return parse_supabase_config(_streamlit_secrets(), os.environ)
+
+def get_missing_supabase_settings():
+    return missing_supabase_settings(_streamlit_secrets(), os.environ)
 
 def supabase_request(method, table="watchlist", params=None, payload=None, prefer=None):
     config = get_supabase_config()
@@ -39,15 +48,22 @@ def supabase_request(method, table="watchlist", params=None, payload=None, prefe
     }
     if prefer:
         headers["Prefer"] = prefer
-    response = requests.request(
-        method,
-        f"{url}/rest/v1/{table}",
-        headers=headers,
-        params=params,
-        json=payload,
-        timeout=15,
-    )
-    response.raise_for_status()
+    try:
+        response = requests.request(
+            method,
+            f"{url}/rest/v1/{table}",
+            headers=headers,
+            params=params,
+            json=payload,
+            timeout=15,
+        )
+    except requests.RequestException as error:
+        raise RuntimeError(
+            "Supabase에 연결하지 못했습니다. SUPABASE_URL이 맞는지, "
+            f"프로젝트가 일시정지 상태는 아닌지 확인하세요. ({type(error).__name__})"
+        ) from error
+    if response.status_code >= 400:
+        raise RuntimeError(describe_supabase_error(response.status_code, response.text, key))
     return response
 
 @st.cache_resource
@@ -1052,9 +1068,32 @@ def render_watchlist(market_name):
     st.markdown("---")
     st.subheader("📌 추세 관찰 목록")
     if get_supabase_config():
-        st.caption("저장소: Supabase 영구 DB")
+        st.caption("저장소: Supabase 영구 DB (연결됨)")
     else:
-        st.warning("Supabase가 연결되지 않았습니다. 현재 목록은 임시 SQLite에 저장되며, Streamlit Cloud 재시작 후 사라질 수 있습니다.")
+        missing = ", ".join(get_missing_supabase_settings())
+        st.warning(
+            "Supabase가 연결되지 않았습니다. 현재 목록은 임시 SQLite에 저장되며, "
+            "Streamlit Cloud 재시작 후 사라집니다. "
+            f"빠진 설정: {missing}"
+        )
+        with st.expander("Supabase 연결 방법"):
+            st.markdown(
+                "Streamlit Cloud 앱의 **Settings → Secrets**에 아래 둘 중 한 형식으로 넣고 앱을 재시작하세요. "
+                "값은 Supabase 프로젝트의 **Settings → API**에서 확인할 수 있습니다."
+            )
+            st.code(
+                'SUPABASE_URL = "https://프로젝트ID.supabase.co"\n'
+                'SUPABASE_SERVICE_ROLE_KEY = "service_role 키"',
+                language="toml",
+            )
+            st.code(
+                '[supabase]\nurl = "https://프로젝트ID.supabase.co"\nservice_role_key = "service_role 키"',
+                language="toml",
+            )
+            st.markdown(
+                "또 Supabase **SQL Editor**에서 `watchlist` 테이블을 먼저 만들어야 합니다. "
+                "생성 SQL은 저장소 README의 'Supabase 설정' 절에 있습니다."
+            )
     baseline_date = st.date_input("관찰 기준일", value=date.today(), max_value=date.today(), key="watch_baseline_date")
     add_col, manual_col = st.columns(2)
     with add_col:
